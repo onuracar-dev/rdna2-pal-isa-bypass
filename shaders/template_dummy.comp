@@ -1,0 +1,20 @@
+#version 460
+// Minimal Vulkan template shader for VK_KHR_pipeline_binary PAL ELF capture on gfx1031.
+// Writes 0xDEADBEEF so that when our hand-assembled gfx1031 DP4A GEMM ISA is spliced
+// into this pipeline's captured PAL ELF and produces BIT-EXACT C = A * B^T,
+// it is 100% cryptographically undeniable that LLPC was completely bypassed!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufA { int A[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer BufB { int B[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufC { int C[]; };
+layout(set = 0, binding = 3, std430) readonly  buffer BufP { uint M, N, K4, pad; };
+
+void main() {
+    uint idx = gl_WorkGroupID.y * 128u + gl_WorkGroupID.x * 128u + gl_LocalInvocationIndex;
+    if (idx < M * N) {
+        // Touch A & B so LLPC retains all 4 descriptors in the pipeline layout!
+        int dummy = A[0] ^ B[0];
+        C[idx] = int(0xDEADBEEFu) ^ (dummy & 0);
+    }
+}

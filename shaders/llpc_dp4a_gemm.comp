@@ -1,0 +1,101 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+// Equivalent Vulkan LLPC SPIR-V INT8 DP4A GEMM (MT=32, NT=64, KT=64, 128 threads, 4x4 reg tile)
+// Apples-to-apples reference against ROCm 7.13 HIP & Hand-Written gfx1031 PAL ISA Spliced Binary!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufA4 { ivec4 A4[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer BufB4 { ivec4 B4[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufC4 { ivec4 C4[]; };
+layout(set = 0, binding = 3, std430) readonly  buffer BufP  { uint M, N, K4, pad; };
+
+shared int shA[2][16][32];
+shared int shB[2][16][64];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint tx  = tid & 15u;
+    const uint ty  = tid >> 4u;
+    const uint mg0 = gl_WorkGroupID.y * 32u;
+    const uint ng0 = gl_WorkGroupID.x * 64u;
+
+    const uint lrow = tid >> 2u;
+    const uint lk4  = (tid & 3u) * 4u;
+    const uint K16  = K4 >> 2u;
+    const uint k4_steps = K4 >> 4u;
+
+    const uint a_off  = (mg0 + lrow) * K16 + (tid & 3u);
+    const uint b0_off = (ng0 + lrow) * K16 + (tid & 3u);
+    const uint b1_off = (ng0 + lrow + 32u) * K16 + (tid & 3u);
+
+    int acc[4][4];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0;
+
+    if (k4_steps > 0u) {
+        ivec4 va  = A4[a_off];
+        ivec4 vb0 = B4[b0_off];
+        ivec4 vb1 = B4[b1_off];
+        shA[0][lk4 + 0u][lrow] = va.x;  shA[0][lk4 + 1u][lrow] = va.y;
+        shA[0][lk4 + 2u][lrow] = va.z;  shA[0][lk4 + 3u][lrow] = va.w;
+        shB[0][lk4 + 0u][lrow]       = vb0.x; shB[0][lk4 + 1u][lrow]       = vb0.y;
+        shB[0][lk4 + 2u][lrow]       = vb0.z; shB[0][lk4 + 3u][lrow]       = vb0.w;
+        shB[0][lk4 + 0u][lrow + 32u] = vb1.x; shB[0][lk4 + 1u][lrow + 32u] = vb1.y;
+        shB[0][lk4 + 2u][lrow + 32u] = vb1.z; shB[0][lk4 + 3u][lrow + 32u] = vb1.w;
+        barrier();
+    }
+
+    for (uint kt = 0u; kt < k4_steps; ++kt) {
+        const uint buf  = kt & 1u;
+        const uint nbuf = buf ^ 1u;
+        const bool has_next = (kt + 1u) < k4_steps;
+        ivec4 na = ivec4(0), nb0 = ivec4(0), nb1 = ivec4(0);
+        if (has_next) {
+            const uint nk = (kt + 1u) * 4u;
+            na  = A4[a_off  + nk];
+            nb0 = B4[b0_off + nk];
+            nb1 = B4[b1_off + nk];
+        }
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            int a0 = shA[buf][kk][ty * 4u + 0u];
+            int a1 = shA[buf][kk][ty * 4u + 1u];
+            int a2 = shA[buf][kk][ty * 4u + 2u];
+            int a3 = shA[buf][kk][ty * 4u + 3u];
+            int b0 = shB[buf][kk][tx * 4u + 0u];
+            int b1 = shB[buf][kk][tx * 4u + 1u];
+            int b2 = shB[buf][kk][tx * 4u + 2u];
+            int b3 = shB[buf][kk][tx * 4u + 3u];
+            acc[0][0] = dotPacked4x8AccSatEXT(a0, b0, acc[0][0]);
+            acc[0][1] = dotPacked4x8AccSatEXT(a0, b1, acc[0][1]);
+            acc[0][2] = dotPacked4x8AccSatEXT(a0, b2, acc[0][2]);
+            acc[0][3] = dotPacked4x8AccSatEXT(a0, b3, acc[0][3]);
+            acc[1][0] = dotPacked4x8AccSatEXT(a1, b0, acc[1][0]);
+            acc[1][1] = dotPacked4x8AccSatEXT(a1, b1, acc[1][1]);
+            acc[1][2] = dotPacked4x8AccSatEXT(a1, b2, acc[1][2]);
+            acc[1][3] = dotPacked4x8AccSatEXT(a1, b3, acc[1][3]);
+            acc[2][0] = dotPacked4x8AccSatEXT(a2, b0, acc[2][0]);
+            acc[2][1] = dotPacked4x8AccSatEXT(a2, b1, acc[2][1]);
+            acc[2][2] = dotPacked4x8AccSatEXT(a2, b2, acc[2][2]);
+            acc[2][3] = dotPacked4x8AccSatEXT(a2, b3, acc[2][3]);
+            acc[3][0] = dotPacked4x8AccSatEXT(a3, b0, acc[3][0]);
+            acc[3][1] = dotPacked4x8AccSatEXT(a3, b1, acc[3][1]);
+            acc[3][2] = dotPacked4x8AccSatEXT(a3, b2, acc[3][2]);
+            acc[3][3] = dotPacked4x8AccSatEXT(a3, b3, acc[3][3]);
+        }
+        if (has_next) {
+            shA[nbuf][lk4 + 0u][lrow] = na.x;  shA[nbuf][lk4 + 1u][lrow] = na.y;
+            shA[nbuf][lk4 + 2u][lrow] = na.z;  shA[nbuf][lk4 + 3u][lrow] = na.w;
+            shB[nbuf][lk4 + 0u][lrow]       = nb0.x; shB[nbuf][lk4 + 1u][lrow]       = nb0.y;
+            shB[nbuf][lk4 + 2u][lrow]       = nb0.z; shB[nbuf][lk4 + 3u][lrow]       = nb0.w;
+            shB[nbuf][lk4 + 0u][lrow + 32u] = nb1.x; shB[nbuf][lk4 + 1u][lrow + 32u] = nb1.y;
+            shB[nbuf][lk4 + 2u][lrow + 32u] = nb1.z; shB[nbuf][lk4 + 3u][lrow + 32u] = nb1.w;
+            barrier();
+        }
+    }
+
+    const uint N4 = N >> 2u;
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint row = mg0 + ty * 4u + i;
+        C4[row * N4 + (ng0 >> 2u) + tx] = ivec4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+    }
+}

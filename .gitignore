@@ -1,0 +1,21 @@
+# Build outputs & compiled binaries
+build/
+dist/
+*.exe
+*.o
+*.obj
+*.spv
+*.elf
+*.hsaco
+*.bin
+*.zip
+*.log
+*.cache
+*.disasm.txt
+*.isa.txt
+
+# Python / OS
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
